@@ -60,6 +60,7 @@ from login_page import (  # noqa: E402
 
 from reconcile import (  # noqa: E402
     LwcParseError,
+    attribute_siteless_lines,
     parse_lwc_sales,
     reconcile_lines,
     parse_fb_cost_file,
@@ -841,6 +842,7 @@ def upload(
         active_site_ids = {r.site_id for r in rules if r.valid_to is None}
 
         lines = parse_lwc_sales(tmp_path)
+        attribute_siteless_lines(lines, sites)
         mismatches = reconcile_lines(lines, rules, sites)
 
         file_rec_id = upsert_file_record(
@@ -860,7 +862,10 @@ def upload(
         # Fully isolated from reconciliation — a failure here must never affect
         # the findings; only changed accounts are written.
         try:
-            accounts = {ln.site_id: ln.account_no for ln in lines if ln.site_id and ln.account_no}
+            # A pub read from DEL NAME is not stored: that would turn one name
+            # match into a permanent account link.
+            accounts = {ln.site_id: ln.account_no for ln in lines
+                        if ln.site_id and ln.account_no and ln.site_from != "del_name"}
             if accounts:
                 # Reuse the snapshot already loaded this request (its sites carry
                 # account_no + the site_ids rec-id map) so the capture adds no
