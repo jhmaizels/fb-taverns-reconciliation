@@ -520,6 +520,15 @@ that close, never compounding it.
    name with `match_del_name`, unique match only). FB is billed LWC's MASTER
    (cost) for them, so the one check is unit = master within `fb_tolerance`,
    else `fb_account_not_at_cost`. A new FB account goes in `FB_OWN_ACCOUNTS`.
+   **Tenant accounts with no SITE ID (22 Dec 2026):** before `reconcile_lines`,
+   `attribute_siteless_lines` puts the pub on a tenant line LWC sent with SITE
+   ID 0, so it is priced as normal: by account (`SITELESS_ACCOUNT_SITES`, else
+   the one site with that stored `account_no`), then by DEL NAME (column I;
+   Robin Price, 16 Dec 2026) only when all its words are in exactly one site's
+   name. Otherwise it stays `line_without_site`. DEL NAME can be the tenant, not
+   the pub ("TINKERSPUB LTD" runs both 808 and 814), so a new account like that
+   goes in `SITELESS_ACCOUNT_SITES`. The page lists what was attributed and the
+   draft email asks LWC to add the site ID.
    Else product not in active master → `product_not_on_master` (medium); else → `tenant_price_missing` (medium).
    If rule found and `status=='managed'` → `site_should_be_managed` (skips price
    checks).

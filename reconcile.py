@@ -471,6 +471,18 @@ ACCOUNT_BRIDGE: dict[str, str] = {}
 # (Del Name)"). FF1031 = FB TAVERNS FH LIMITED.
 FB_OWN_ACCOUNTS: frozenset[str] = frozenset({"FF1031"})
 
+# TENANT accounts LWC opened without a SITE ID, and the pub each one is. LWC
+# moved both tenants to a new account in early December 2026 and left SITE ID
+# at 0, so nothing on them was price-checked (weeks of 7 and 14 Dec 2026).
+# DEL NAME alone does not settle FT1086: it says "TINKERSPUB LTD", the tenant
+# of the Colliery Inn (808) as well; the OUTLET column says T/A WHEATSHEAF, and
+# the Wheatsheaf at Chilton (839) is another tenant on its own account.
+# Only used while a line has no SITE ID: LWC's own SITE ID always wins.
+SITELESS_ACCOUNT_SITES: dict[str, str] = {
+    "FR0788": "802",  # Samsons Conversion Ltd, Rose & Crown (was FR0754)
+    "FT1086": "814",  # Tinkerspub Ltd, Wheatsheaf Houghton (was FW0808)
+}
+
 
 @dataclass
 class InvoiceLine:
@@ -495,6 +507,9 @@ class InvoiceLine:
     # line is built by hand (tests) — the writer then falls back to the line's
     # occurrence within its (site, product, invoice, type) group.
     row_no: int | None = None
+    # How the pub was found when LWC sent no SITE ID (attribute_siteless_lines):
+    # "account" or "del_name". "" = site_id is LWC's own, or there is none.
+    site_from: str = ""
 
 
 class LwcParseError(ValueError):
@@ -699,6 +714,55 @@ def is_fb_account_stock(line: "InvoiceLine") -> bool:
         and (line.account_no or "").strip().upper() in FB_OWN_ACCOUNTS
         and bool((line.del_name or "").strip())
     )
+
+
+# Words that say nothing about WHICH pub a name means.
+_NAME_NOISE = {"THE", "T", "A", "TA", "LTD", "LIMITED", "NEW", "PUB", "PUBS", "CO", "AND", "OF"}
+
+
+def name_tokens(name: str) -> frozenset[str]:
+    words = re.findall(r"[A-Z0-9]+", (name or "").upper().replace("'", ""))
+    return frozenset(w for w in words if w not in _NAME_NOISE and not w.isdigit())
+
+
+def attribute_siteless_lines(lines: list[InvoiceLine], sites: dict[str, dict]) -> int:
+    """Put the pub on TENANT lines LWC sent with no SITE ID, in place, so they
+    are priced like any other line. Returns how many were attributed.
+
+    In order: the account (SITELESS_ACCOUNT_SITES, else the one site whose
+    stored account_no it is), then DEL NAME (column I, where LWC says the pub
+    is; Robin Price, 16 Dec 2026) when every word of it is in exactly ONE
+    site's name. Anything less certain is left alone and stays
+    `line_without_site`: a wrong pub would be priced against the wrong prices.
+    Stock on FB's own account is left alone too (is_fb_account_stock)."""
+    by_account: dict[str, set[str]] = {}
+    for sid, info in sites.items():
+        acct = ((info or {}).get("account_no") or "").strip().upper()
+        if acct and not names_no_site(sid):
+            by_account.setdefault(acct, set()).add(sid)
+    site_tokens = {
+        sid: name_tokens((info or {}).get("name") or "")
+        for sid, info in sites.items() if not names_no_site(sid)
+    }
+    n = 0
+    for line in lines:
+        acct = (line.account_no or "").strip().upper()
+        if not names_no_site(line.site_id) or acct in FB_OWN_ACCOUNTS:
+            continue
+        sid, how = SITELESS_ACCOUNT_SITES.get(acct, ""), "account"
+        if sid not in sites:
+            hits = by_account.get(acct, set())
+            sid = next(iter(hits)) if len(hits) == 1 else ""
+        if not sid:
+            want, how = name_tokens(line.del_name), "del_name"
+            named = [s for s, have in site_tokens.items() if want and want <= have]
+            sid = named[0] if len(named) == 1 else ""
+        if not sid:
+            continue
+        line.site_id, line.site_from = sid, how
+        line.site_name = (sites[sid] or {}).get("name") or line.site_name
+        n += 1
+    return n
 
 
 def is_support_rule(r: Rule) -> bool:
@@ -1236,6 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
         lines = parse_lwc_sales(args.sales_file)
         if not rules:
             sys.exit("No pricing rules loaded — refusing to reconcile.")
+        attribute_siteless_lines(lines, sites)
         mismatches = reconcile_lines(lines, rules, sites, tolerance=args.tolerance, fb_tolerance=args.fb_tolerance)
 
         out_path = args.out

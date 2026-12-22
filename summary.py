@@ -17,7 +17,7 @@ from datetime import date, timedelta
 from html import escape
 from typing import Iterable
 
-from reconcile import InvoiceLine, Mismatch, is_fb_account_stock  # type: ignore
+from reconcile import InvoiceLine, Mismatch, is_fb_account_stock, name_tokens  # type: ignore
 
 
 # ---------- data shapes ----------
@@ -104,6 +104,18 @@ class FbStockRow:
 
 
 @dataclass
+class AttributedAccount:
+    """One LWC account with no SITE ID, and the pub its lines were checked as."""
+    account_no: str
+    del_name: str
+    site_id: str
+    site_name: str
+    site_from: str         # "account" or "del_name"
+    line_count: int = 0
+    invoices: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Summary:
     file_name: str
     line_count: int
@@ -124,18 +136,12 @@ class Summary:
     # Stock FB bought for pubs on its own LWC account (reconcile.FB_OWN_ACCOUNTS):
     # no SITE ID, the pub named in DEL NAME. Listed by pub, never asked of LWC.
     fb_paid_stock: list[FbStockRow] = field(default_factory=list)
+    # Tenant accounts LWC sent with no SITE ID whose pub we found ourselves
+    # (reconcile.attribute_siteless_lines). Priced as normal.
+    attributed_accounts: list[AttributedAccount] = field(default_factory=list)
 
 
 # ---------- FB-account stock: which pub DEL NAME names ----------
-
-# Words that say nothing about WHICH pub a name means.
-_NAME_NOISE = {"THE", "T", "A", "TA", "LTD", "LIMITED", "NEW", "PUB", "PUBS", "CO", "AND", "OF"}
-
-
-def _name_tokens(name: str) -> frozenset[str]:
-    words = re.findall(r"[A-Z0-9]+", (name or "").upper().replace("'", ""))
-    return frozenset(w for w in words if w not in _NAME_NOISE and not w.isdigit())
-
 
 def match_del_name(del_name: str, names: dict[str, str]) -> str:
     """The site id whose name DEL NAME names, or "" when none or several do.
@@ -145,12 +151,12 @@ def match_del_name(del_name: str, names: dict[str, str]) -> str:
     shorter ("THE BELL"). A site matches when, ignoring words like THE / LTD /
     T/A, all of one name's words are in the other. Only a UNIQUE match counts;
     otherwise the row shows LWC's name alone rather than a guess."""
-    want = _name_tokens(del_name)
+    want = name_tokens(del_name)
     if not want:
         return ""
     hits = set()
     for sid, nm in names.items():
-        have = _name_tokens(nm)
+        have = name_tokens(nm)
         if have and (want <= have or have <= want):
             hits.add(sid)
     return next(iter(hits)) if len(hits) == 1 else ""
@@ -384,6 +390,17 @@ def build_summary(
         ))
     fb_paid_stock.sort(key=lambda r: (r.del_name, r.invoice_date, r.invoice_no, r.product_code))
 
+    attributed: dict[tuple[str, str], AttributedAccount] = {}
+    for l in lines:
+        if not l.site_from:
+            continue
+        a = attributed.setdefault((l.account_no, l.site_id), AttributedAccount(
+            account_no=l.account_no, del_name=l.del_name, site_id=l.site_id,
+            site_name=l.site_name, site_from=l.site_from))
+        a.line_count += 1
+        if l.invoice_no not in a.invoices:
+            a.invoices.append(l.invoice_no)
+
     products_not_on_master = _finalize(_pnm)
     tenant_price_missing = _finalize(_tpm)
     products_not_on_master.sort(key=lambda r: (r.product_code, r.site_id))
@@ -402,6 +419,7 @@ def build_summary(
         sites_in_sales_not_on_master=sites_in_sales_not_on_master,
         lines_without_site=lines_without_site,
         fb_paid_stock=fb_paid_stock,
+        attributed_accounts=sorted(attributed.values(), key=lambda a: (a.site_id, a.account_no)),
         other_counts=other_counts,
         total_tenant_delta=sum(b.total_delta for b in tenant_blocks),
         total_fb_delta=sum(b.total_delta for b in fb_blocks),
@@ -948,6 +966,25 @@ def render_summary_html(
             parts.append(f"<tr><td>{escape(r.site_id)}</td><td>{escape(r.site_name)}</td></tr>")
         parts.append("</tbody></table>")
 
+    if s.attributed_accounts:
+        parts.append(
+            f"<h3>Accounts with no site ID, pub found <span class='pill'>{len(s.attributed_accounts)}</span></h3>"
+            "<p class='sub'>LWC sent these lines with no SITE ID. We worked out the pub and "
+            "<strong>checked their prices as normal</strong>, so any difference is in the "
+            "sections above. If a pub is wrong, tell LWC the right one. The draft email below "
+            "asks LWC to put the site ID on each account.</p>"
+            "<table><thead><tr><th>Account</th><th>Del Name</th><th>Checked as</th>"
+            "<th>Found by</th><th>Invoices</th><th class='r'>Lines</th></tr></thead><tbody>"
+        )
+        for a in s.attributed_accounts:
+            how = "Account number" if a.site_from == "account" else "Del Name"
+            parts.append(
+                f"<tr><td>{escape(a.account_no)}</td><td>{escape(a.del_name)}</td>"
+                f"<td>{escape(a.site_id)} {escape(a.site_name)}</td><td>{how}</td>"
+                f"<td>{escape(', '.join(a.invoices))}</td><td class='r'>{a.line_count}</td></tr>"
+            )
+        parts.append("</tbody></table>")
+
     if s.lines_without_site:
         parts.append(
             f"<h3>Lines with no site ID <span class='pill'>{len(s.lines_without_site)}</span></h3>"
@@ -1028,7 +1065,8 @@ def render_summary_html(
     # from the draft live. The accept buttons' JS also lives in this block, so it
     # is emitted whenever there is anything actionable on the page.
     if (s.tenant_blocks or s.fb_blocks or s.products_not_on_master
-            or s.tenant_price_missing or s.lines_without_site):
+            or s.tenant_price_missing or s.lines_without_site
+            or s.attributed_accounts):
         default_subject = f"FB Taverns pricing — {s.file_name}"
         email_data = {
             "file": s.file_name,
@@ -1063,6 +1101,11 @@ def render_summary_html(
                  "outlet": r.site_name, "product": r.product_code, "desc": r.product_desc,
                  "qty": r.qty, "charged": round(r.charged, 2)}
                 for r in s.lines_without_site
+            ],
+            # Accounts whose pub we found: LWC only has to add the site ID.
+            "account_site_ids": [
+                {"account": a.account_no, "site": a.site_id, "site_name": a.site_name}
+                for a in s.attributed_accounts
             ],
         }
         parts.append("<h2>5. Draft email to LWC</h2>")
@@ -1193,6 +1236,15 @@ _FINDINGS_JS = """<script>
           line += 'please confirm the agreed tenant price (currently charged ' + money(x.charged) + ')';
         }
         L.push(line);
+      });
+      L.push('');
+    }
+    // Accounts sent with no SITE ID whose pub we already know.
+    var acctSites = e.account_site_ids || [];
+    if (acctSites.length) {
+      L.push(n() + ') These accounts come through with no site ID. Please add it on your system so it shows on future files:');
+      acctSites.forEach(function (x) {
+        L.push('   - Account ' + x.account + ': site ID ' + x.site + ' (' + x.site_name + ')');
       });
       L.push('');
     }
